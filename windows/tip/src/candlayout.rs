@@ -907,6 +907,47 @@ pub fn rect_usable(left: i32, top: i32, right: i32, bottom: i32) -> bool {
     bottom > top
 }
 
+/// Inset from the bottom of a work area / host window when synthesising a caret-like fallback anchor
+/// (docs/spec/windows-tip.md §3.15). Large enough that `place` flips the popup above the anchor with
+/// a comfortable margin from the taskbar / window edge; small enough to stay inside short windows.
+pub const FALLBACK_ANCHOR_MARGIN: i32 = 48;
+
+/// Synthetic 1×2 screen anchor at the bottom-centre of `work`, inset by `margin` from the bottom edge.
+/// Used when `GetTextExt` / `CompAnchorCache` / `GetGUIThreadInfo` all fail (e.g. Unreal `WS_POPUP`
+/// fullscreen hosts that never report text extents) so the candidate popup can still draw instead of
+/// falling back to blind selection. Returns `None` when `work` is too small for a usable rect.
+pub fn fallback_anchor_rect(work: Rect, margin: i32) -> Option<Rect> {
+    let w = work.right.saturating_sub(work.left);
+    let h = work.bottom.saturating_sub(work.top);
+    if w < 2 || h < 2 {
+        return None;
+    }
+    let max_margin = h.saturating_sub(2) / 2;
+    let m = margin.clamp(0, max_margin);
+    let bottom = work.bottom.saturating_sub(m);
+    let top = bottom.saturating_sub(2);
+    if !rect_usable(0, top, 1, bottom) {
+        return None;
+    }
+    let left = work.left.saturating_add(w / 2);
+    Some(Rect {
+        left,
+        top,
+        right: left.saturating_add(1),
+        bottom,
+    })
+}
+
+/// Like `fallback_anchor_rect`, but first intersects `bounds` (typically a host window's screen rect)
+/// with `work` so a windowed game keeps the popup near its own bottom-centre rather than the monitor's.
+pub fn fallback_anchor_in_bounds(bounds: Rect, work: Rect, margin: i32) -> Option<Rect> {
+    let left = bounds.left.max(work.left);
+    let top = bounds.top.max(work.top);
+    let right = bounds.right.min(work.right);
+    let bottom = bounds.bottom.min(work.bottom);
+    fallback_anchor_rect(Rect { left, top, right, bottom }, margin)
+}
+
 /// Where the window's top-left corner goes: at the bottom-left of the composition `comp`; when it does not fit below inside `work` (the work area of
 /// the monitor), above the composition, its bottom at the composition's top; pushed up when it runs out on the bottom, then down when out on the
 /// top (the top edge wins when the window is taller than the work area); pushed left when it runs out on the right, then right when out on the
@@ -1445,6 +1486,44 @@ mod tests {
         assert!(!rect_usable(100, 224, 116, 200)); // bottom < top
         assert!(rect_usable(-500, -200, -484, -180)); // negative multi-monitor coords
         assert!(!rect_usable(-500, -180, -484, -200));
+    }
+
+    #[test]
+    fn fallback_anchor_rect_is_bottom_centre_usable_and_rejects_degenerate_work() {
+        let work = r(0, 0, 1920, 1080);
+        let a = fallback_anchor_rect(work, FALLBACK_ANCHOR_MARGIN).expect("usable work area");
+        assert!(rect_usable(a.left, a.top, a.right, a.bottom));
+        assert_eq!(a.left, 960);
+        assert_eq!(a.right, 961);
+        assert_eq!(a.bottom, 1080 - FALLBACK_ANCHOR_MARGIN);
+        assert_eq!(a.top, a.bottom - 2);
+        // `place` flips above near the bottom edge and stays inside work.
+        let (x, y) = place(a, 142, 323, work);
+        assert_eq!(x, 960);
+        assert!(y + 323 <= work.bottom);
+        assert!(y >= work.top);
+
+        assert!(fallback_anchor_rect(r(0, 0, 0, 0), 48).is_none());
+        assert!(fallback_anchor_rect(r(10, 10, 11, 11), 48).is_none()); // h < 2
+        // Negative multi-monitor work area still yields a usable bottom-centre rect.
+        let neg = fallback_anchor_rect(r(-1920, -1080, 0, 0), 48).expect("negative monitor");
+        assert!(rect_usable(neg.left, neg.top, neg.right, neg.bottom));
+        assert_eq!(neg.left, -960);
+    }
+
+    #[test]
+    fn fallback_anchor_in_bounds_prefers_window_intersection_over_full_work() {
+        let work = r(0, 0, 1920, 1080);
+        // Windowed host occupying the left half: fallback sits in that half, not monitor centre.
+        let win = r(100, 200, 900, 800);
+        let a = fallback_anchor_in_bounds(win, work, 40).expect("intersected bounds");
+        assert_eq!(a.left, 100 + (900 - 100) / 2);
+        assert_eq!(a.bottom, 800 - 40);
+        // Bounds completely outside work -> empty intersection -> None.
+        assert!(fallback_anchor_in_bounds(r(2000, 2000, 2100, 2100), work, 24).is_none());
+        // Bounds larger than work clamps to work bottom-centre.
+        let full = fallback_anchor_in_bounds(r(-100, -100, 3000, 3000), work, FALLBACK_ANCHOR_MARGIN).expect("clamped");
+        assert_eq!(full, fallback_anchor_rect(work, FALLBACK_ANCHOR_MARGIN).unwrap());
     }
 
     #[test]

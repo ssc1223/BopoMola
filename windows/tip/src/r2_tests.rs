@@ -471,10 +471,15 @@ fn child_present_ui_retry_zeroing() {
     drop(returned);
     cand::hide();
 
-    // 3. DrawD2D with Fallback C (rect: None): returns (Some(Show), false) without leaking marker, then panic drops & zeroes it.
+    // 3. DrawD2D with Fallback C (rect: None, needs_layout_retry): screen work-area fallback draws the
+    //    popup (visible == true) while keeping Show.rect == None so LayoutRetry can still upgrade; panic
+    //    drops & zeroes without leaking the marker. SEC-SM-01 (S0, needs_layout_retry == false) stays
+    //    invisible and is covered separately in tip.rs.
     let (returned_none, visible_none) = cand::present_ui(None, make_retry_show(None), None);
     let returned_none = returned_none.expect("Fallback C DrawD2D returns Some(Show)");
-    assert!(!visible_none, "rect: None under DrawD2D must report visible == false (SEC-SM-01)");
+    assert!(visible_none, "Fallback C must draw via screen work-area fallback when a monitor is available");
+    assert!(returned_none.rect.is_none(), "Show.rect stays None so LayoutRetry can upgrade on OnLayoutChange");
+    assert!(returned_none.needs_layout_retry);
     let r: Result<()> = guard::com_with(
         || -> Result<()> {
             let _held = returned_none;

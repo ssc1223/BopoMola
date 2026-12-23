@@ -12106,6 +12106,7 @@ mod tests {
             let arm_retry = |svc: &ComObject<TextService>, ctx: &ITfContext, comp: &ITfComposition| {
                 *svc.comp.borrow_mut() = Some(Comp { composition: comp.clone(), ctx: ctx.clone() });
                 let show = cand::capture(1, ctx, Some(comp), &out, &cfg, 0, false, &mut *svc.last_anchor.borrow_mut()).expect("Fallback C");
+                // Capture keeps rect == None (D2D synthesises a work-area anchor at present time) so LayoutRetry can upgrade.
                 assert!(show.needs_layout_retry && show.rect.is_none());
                 svc.apply_row_action(RowAction::Replace(Some(PopupShow::Cand(show))));
                 svc.sync_layout_sink_for_comp();

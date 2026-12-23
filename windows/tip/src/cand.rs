@@ -67,8 +67,8 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
@@ -86,10 +86,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, TrackMouseEvent, TME
 use windows::Win32::UI::TextServices::{ITfComposition, ITfContext, ITfDocumentMgr, ITfUIElementMgr, TF_DEFAULT_SELECTION, TF_SELECTION};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, IsWindowVisible, RegisterClassExW, SetWindowPos, ShowWindow, UpdateLayeredWindow,
-    EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW, GA_ROOT, GUITHREADINFO, HWND_TOPMOST, MA_NOACTIVATE, OBJID_CLIENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_SETTINGCHANGE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, RegisterClassExW, SetWindowPos, ShowWindow,
+    UpdateLayeredWindow, EVENT_OBJECT_IME_CHANGE, EVENT_OBJECT_IME_HIDE, EVENT_OBJECT_IME_SHOW, GA_ROOT, GUITHREADINFO, HWND_TOPMOST, MA_NOACTIVATE, OBJID_CLIENT, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Maximum rows shown in the single-column candidate window (digits 1–9).
@@ -355,6 +355,94 @@ fn gui_thread_caret() -> GuiCaret {
             return GuiCaret::None;
         }
         gui_thread_caret_from_info(tid, &gui)
+    }
+}
+
+/// Same-thread HWND usable as a geometry hint for the screen-work-area fallback (never cross-thread).
+/// Returns `None` when the handle is missing, foreign-threaded, or a Win32 `ES_PASSWORD` edit — the last
+/// is defence-in-depth; `capture` must already have refused password / `suppress_cand` fields.
+#[cfg(windows)]
+fn same_thread_geometry_hwnd(hint: HWND) -> Option<HWND> {
+    // SAFETY: plain existence / thread-id / style queries on a caller-supplied HWND.
+    unsafe {
+        let tid = GetCurrentThreadId();
+        let ok = |h: HWND| -> bool {
+            !h.0.is_null() && IsWindow(Some(h)).as_bool() && GetWindowThreadProcessId(h, None) == tid
+        };
+        let mut h = hint;
+        if !ok(h) {
+            h = GetFocus();
+        }
+        if !ok(h) {
+            return None;
+        }
+        if crate::privacy_gate::hwnd_is_edit_password(h) {
+            return None;
+        }
+        Some(h)
+    }
+}
+
+/// Last-resort screen anchor when `GetTextExt` / `CompAnchorCache` / `GetGUIThreadInfo` all fail:
+/// bottom-centre of the focused host window (clamped to that monitor's work area), else the primary
+/// monitor work area. Callers must already have passed privacy gates; this never invents a rect for
+/// password edits. Does not steal focus (`WS_EX_NOACTIVATE` popup still uses `pick_owner` separately).
+#[cfg(windows)]
+fn screen_fallback_anchor(owner_hint: HWND) -> Option<(RECT, HWND)> {
+    // SAFETY: monitor / window rect queries only; no focus changes.
+    unsafe {
+        let host = same_thread_geometry_hwnd(owner_hint);
+        let (bounds, mon, owner) = if let Some(h) = host {
+            let mut wr = RECT::default();
+            if GetWindowRect(h, &mut wr).is_err()
+                || !candlayout::rect_usable(wr.left, wr.top, wr.right, wr.bottom)
+            {
+                let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                (None, mon, h)
+            } else {
+                let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                (Some(wr), mon, h)
+            }
+        } else {
+            let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            (None, mon, HWND::default())
+        };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
+        }
+        let work = Rect {
+            left: mi.rcWork.left,
+            top: mi.rcWork.top,
+            right: mi.rcWork.right,
+            bottom: mi.rcWork.bottom,
+        };
+        let anchor = if let Some(b) = bounds {
+            candlayout::fallback_anchor_in_bounds(
+                Rect {
+                    left: b.left,
+                    top: b.top,
+                    right: b.right,
+                    bottom: b.bottom,
+                },
+                work,
+                candlayout::FALLBACK_ANCHOR_MARGIN,
+            )?
+        } else {
+            candlayout::fallback_anchor_rect(work, candlayout::FALLBACK_ANCHOR_MARGIN)?
+        };
+        Some((
+            RECT {
+                left: anchor.left,
+                top: anchor.top,
+                right: anchor.right,
+                bottom: anchor.bottom,
+            },
+            owner,
+        ))
     }
 }
 
@@ -1889,8 +1977,10 @@ fn ensure_window(owner: HWND, x: i32, y: i32) -> Option<HWND> {
 /// Returns `(visible, needs_retry, retained)`:
 /// - `Decision::HostDraws`: hides D2D without ending UIElement and returns `(true, false, retain.then_some(v))`
 ///   (NEVER sets `needs_retry` so `layout_retry` is never armed on UILess hosts, preserving `r2_tests.rs`).
-/// - `Decision::DrawD2D`: draws the D2D popup; `needs_retry = v.needs_layout_retry && (drawn || v.rect.is_none())`;
-///   returns `(drawn, needs_retry, (needs_retry || (retain && drawn)).then_some(v))`.
+/// - `Decision::DrawD2D`: draws the D2D popup (using a screen work-area fallback when
+///   `needs_layout_retry && selected.is_some() && rect.is_none()`); `needs_retry =
+///   v.needs_layout_retry && (drawn || v.rect.is_none())`; returns
+///   `(drawn, needs_retry, (needs_retry || (retain && drawn)).then_some(v))`.
 #[cfg(windows)]
 pub fn present_ui_with_retain(
     mgr: Option<&ITfUIElementMgr>,
@@ -1945,8 +2035,10 @@ pub fn show(v: Show) {
 
 /// Draws `v` and shows/moves the D2D window, registering `on_action` in thread-local `STATE`.
 /// Returns `true` iff the frame was drawn and presented.
-/// On any failure (including `rect.is_none()` under `Decision::DrawD2D` or a caught panic),
-/// hides D2D, zeroes both caches, and ends any orphaned `DrawD2D` UIElement (W8-04, W8-07).
+/// On any failure (including `rect.is_none()` without a usable screen work-area fallback under
+/// `Decision::DrawD2D`, or a caught panic), hides D2D, zeroes both caches, and ends any orphaned
+/// `DrawD2D` UIElement (W8-04, W8-07). When `needs_layout_retry && selected.is_some() && rect.is_none()`,
+/// synthesises a bottom-centre work-area anchor so hosts that never report text extents still show.
 #[cfg(windows)]
 pub fn show_with_action(v: &Show, on_action: Option<ActionCb>) -> bool {
     uielem::bump_hide_gen_and_cancel();
@@ -1963,11 +2055,23 @@ pub fn show_with_action(v: &Show, on_action: Option<ActionCb>) -> bool {
 
 #[cfg(windows)]
 fn show_inner(v: &Show, on_action: Option<ActionCb>) -> bool {
-    let Some(v_rect) = v.rect else { return false };
+    // Fallback C: composition hosts that never report text extents (e.g. Unreal `WS_POPUP` fullscreen)
+    // keep `rect == None` with `needs_layout_retry` so `LayoutRetry` still arms; synthesise a work-area
+    // anchor here so DrawD2D can show instead of blind selection. Password / `suppress_cand` never reach
+    // this path (`capture` returns `None`). S0 SEC-SM-01 (`needs_layout_retry == false`, `rect == None`)
+    // stays invisible.
+    let (v_rect, owner_hint) = match v.rect {
+        Some(r) => (r, v.owner),
+        None if v.needs_layout_retry && v.selected.is_some() => match screen_fallback_anchor(v.owner) {
+            Some((r, hwnd)) => (r, if !hwnd.0.is_null() { hwnd } else { v.owner }),
+            None => return false,
+        },
+        None => return false,
+    };
     let t_first = timing::now_us();
     let _dpi = DpiScope::enter();
     let Some((d2d, dw)) = factories() else { return false };
-    let owner = pick_owner(v.owner);
+    let owner = pick_owner(owner_hint);
     let fresh = state().is_none();
     let Some(hwnd) = ensure_window(owner, v_rect.left, v_rect.bottom) else { return false };
     if fresh && !FIRST_DONE.swap(true, Ordering::Relaxed) {
@@ -2432,6 +2536,45 @@ mod tests {
         assert!(after_rect.bottom <= text.top, "updated window should remain above text: win={after_rect:?} text={text:?}");
         let moves = MOVES.with(|m| m.take());
         assert!(moves.iter().all(|&y| y < text.top), "window parked below the text during the update: {moves:?}");
+    }
+
+    /// Fallback C: `rect == None` + `needs_layout_retry` must still draw via the screen work-area
+    /// anchor; S0 SEC-SM-01 (`needs_layout_retry == false`) must stay invisible.
+    #[cfg(windows)]
+    #[test]
+    fn screen_work_area_fallback_draws_when_layout_retry_pending_but_not_for_s0() {
+        let _gdi = crate::GDI_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        destroy();
+        struct DestroyGuard;
+        impl Drop for DestroyGuard {
+            fn drop(&mut self) {
+                destroy();
+            }
+        }
+        let _destroy = DestroyGuard;
+
+        let mut fallback = sample_show(Mode::VerticalCand, 3, 3);
+        fallback.rect = None;
+        fallback.needs_layout_retry = true;
+        fallback.anchor_span = Some((0, 1));
+        assert!(
+            show_with_action(&fallback, None),
+            "Fallback C must draw with screen work-area anchor when a monitor is available"
+        );
+        let (hwnd, shown) = window_for_test().expect("fallback candidate window");
+        assert!(shown);
+        let mut wr = RECT::default();
+        // SAFETY: querying this thread's candidate window.
+        assert!(unsafe { GetWindowRect(hwnd, &mut wr) }.is_ok());
+        assert!(wr.right > wr.left && wr.bottom > wr.top, "fallback popup must have non-empty screen rect");
+
+        hide();
+        let mut s0 = sample_show(Mode::VerticalCand, 1, 1);
+        s0.rect = None;
+        s0.needs_layout_retry = false;
+        s0.anchor_span = None;
+        assert!(!show_with_action(&s0, None), "SEC-SM-01: S0 without rect must not invent a fallback popup");
+        assert!(window_for_test().is_none_or(|(_, shown)| !shown), "S0 miss must leave candidate hidden");
     }
 
     /// W8-02 / §3.1: verifies `GWLP_USERDATA == 0`, `GCL_CBWNDEXTRA == 0`, unpaired/hidden/cross-page
